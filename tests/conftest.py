@@ -16,6 +16,7 @@ os.environ["BENTO_JSON_LOGS"] = "false"
 os.environ["CORS_ORIGINS"] = "*"
 
 from bento_authorization_service.config import get_config
+from bento_authorization_service.constants import STANDARD_CLIENT_ID_CLAIMS
 from bento_authorization_service.db import Database, get_db
 from bento_authorization_service.idp_manager import BaseIdPManager, get_idp_manager
 from bento_authorization_service.logger import get_logger
@@ -137,12 +138,12 @@ async def idp_manager(logger: structlog.stdlib.BoundLogger):
 
 @pytest.fixture(name="pe")
 def policy_engine(db: Database, idp_manager: BaseIdPManager):
-    return BentoPolicyEngine(idp_manager, db)
+    return BentoPolicyEngine(idp_manager, db, client_id_claims=STANDARD_CLIENT_ID_CLAIMS)
 
 
 @pytest.fixture(name="pe_no")
 def policy_engine_no_db_init(db_no: Database, idp_manager: BaseIdPManager):
-    return BentoPolicyEngine(idp_manager, db_no)
+    return BentoPolicyEngine(idp_manager, db_no, client_id_claims=STANDARD_CLIENT_ID_CLAIMS)
 
 
 @pytest.fixture()

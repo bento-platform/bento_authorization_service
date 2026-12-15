@@ -22,6 +22,7 @@ from pydantic import SecretStr, ValidationError
 from structlog.testing import LogCapture
 
 from bento_authorization_service.config import Config
+from bento_authorization_service.constants import STANDARD_CLIENT_ID_CLAIMS
 from bento_authorization_service.data_provider.base import BaseDataProvider
 from bento_authorization_service.idp_manager import BaseIdPManager
 from bento_authorization_service.main import app
@@ -90,6 +91,7 @@ def make_policy_engine(
     return PcglPolicyEngine(
         idp_manager,
         provider or MemoryDataProvider(),
+        client_id_claims=STANDARD_CLIENT_ID_CLAIMS,
         pcgl_authz_url=url,
         pcgl_service_id=SERVICE_ID,
         pcgl_service_secret=SecretStr(SERVICE_SECRET),
@@ -253,10 +255,12 @@ async def test_evaluate_logs_once_with_pcgl_decisions(
     await engine.evaluate((R_A_EXP, R_B_EXP), (P_DOWNLOAD_METADATA,), USER_TOKEN, sd.TEST_TOKEN_DATA, plogger)
     entries = [e for e in log_output.entries if e["event"] == "evaluate"]
     assert len(entries) == 1  # R_B_EXP (STUDY_B) is not allowed
-    log_obj = entries[0]["positional_args"][0]
+    log_obj = entries[0]
+    assert "positional_args" not in log_obj  # the real logger config drops these
     assert log_obj["decisions"] == [[True], [False]]  # final decisions, after PCGL
     assert log_obj["pcgl_decisions"] == {STUDY_A: True, STUDY_B: False}
     assert log_obj["user"]["sub"] == sd.SUB
+    assert log_obj["user"]["client"] == sd.CLIENT
 
 
 @pytest.mark.asyncio
@@ -607,13 +611,19 @@ def test_get_policy_engine_sync():
     assert pe.verify_ssl  # debug mode does not turn off TLS verification...
     assert pe.jwt_access_tokens
 
-    pe = get_policy_engine.__wrapped__(Config(**PCGL_SETTINGS, bento_validate_ssl=False), idp_manager, provider)
+    pe = get_policy_engine.__wrapped__(
+        Config(**PCGL_SETTINGS, bento_validate_ssl=False, token_client_id_claims=("azp", "aud")), idp_manager, provider
+    )
     assert isinstance(pe, PcglPolicyEngine)
     assert not pe.verify_ssl  # ... only BENTO_VALIDATE_SSL does
+    assert pe.client_id_claims == ("azp", "aud")
 
-    pe = get_policy_engine.__wrapped__(Config(jwt_access_tokens=False), idp_manager, provider)
+    pe = get_policy_engine.__wrapped__(
+        Config(jwt_access_tokens=False, token_client_id_claims=("azp", "aud")), idp_manager, provider
+    )
     assert type(pe) is BentoPolicyEngine
     assert not pe.jwt_access_tokens
+    assert pe.client_id_claims == ("azp", "aud")
 
 
 # --- policy routers with the PCGL engine -------------------------------------------------------------------------

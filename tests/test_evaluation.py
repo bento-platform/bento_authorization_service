@@ -1,3 +1,4 @@
+import jwt
 import pytest
 from bento_lib.auth.permissions import P_DELETE_DATA, P_QUERY_DATA, P_QUERY_PROJECT_LEVEL_BOOLEAN
 from fastapi import status
@@ -5,6 +6,7 @@ from fastapi.testclient import TestClient
 from pydantic import BaseModel, RootModel
 from structlog.stdlib import BoundLogger
 
+from bento_authorization_service.constants import STANDARD_CLIENT_ID_CLAIMS
 from bento_authorization_service.db import Database
 from bento_authorization_service.idp_manager import IdPManager
 from bento_authorization_service.models import (
@@ -22,8 +24,10 @@ from bento_authorization_service.policy_engine.evaluation import (
     check_if_token_matches_subject,
     check_token_against_issuer_based_model_obj,
     filter_matching_grants,
+    get_token_client,
     resource_is_equivalent_or_contained,
 )
+from bento_authorization_service.policy_engine.token_data import TokenData
 
 from . import shared_data as sd
 from .utils import compare_via_json
@@ -52,31 +56,73 @@ VALID_EVALUATE_ONE_BODY = {
 }
 
 
+CLAIMS = STANDARD_CLIENT_ID_CLAIMS
+WITH_AUD = ("azp", "client_id", "aud")
+
+
+@pytest.mark.parametrize(
+    "token_data, claims, client",
+    [
+        ({"azp": "a", "client_id": "b", "aud": "c"}, WITH_AUD, "a"),  # azp wins
+        ({"azp": "", "client_id": "b", "aud": "c"}, WITH_AUD, "b"),  # empty claims are skipped
+        ({"aud": "c"}, CLAIMS, None),  # aud is not used by default
+        ({"aud": "c"}, WITH_AUD, "c"),
+        ({"aud": ["c"]}, WITH_AUD, "c"),
+        ({"aud": ["c", "d"]}, WITH_AUD, None),  # multiple audiences: can't tell which one is the client
+        (None, WITH_AUD, None),
+        # aud is only a fallback: never used if the token has a standard client ID claim, wherever aud is listed
+        ({"azp": "a", "aud": "c"}, ("aud", "azp"), "a"),
+        ({"azp": "a", "aud": "c"}, ("aud",), None),
+        ({"client_id": "b", "aud": "c"}, ("aud",), None),
+    ],
+)
+def test_get_token_client(token_data, claims, client):
+    assert get_token_client(token_data, claims) == client
+
+
+def test_client_grants_from_aud(logger: BoundLogger):
+    # Token from an IdP which only puts the client ID in aud (e.g., CILogon): no azp or client_id.
+    td: TokenData = {"iss": sd.ISS, "sub": "someone", "aud": sd.CLIENT}
+    grants = (
+        sd.TEST_GRANT_CLIENT_PROJECT_1_QUERY_DATA,  # {iss, client} subject
+        sd.TEST_GRANT_GROUP_0_PROJECT_1_QUERY_DATA,  # group 0: [{iss, client}] members
+    )
+
+    def _matching(claims: tuple[str, ...]) -> tuple[GrantModel, ...]:
+        return tuple(
+            filter_matching_grants(
+                grants, sd.TEST_GROUPS_DICT, td, sd.RESOURCE_PROJECT_1, logger, client_id_claims=claims
+            )
+        )
+
+    assert _matching(WITH_AUD) == grants
+    assert _matching(CLAIMS) == ()
+
+
 def test_token_issuer_based_comparison():
-    assert not check_token_against_issuer_based_model_obj(
-        sd.TEST_TOKEN_DATA, IssuerAndSubjectModel(iss="other", sub=sd.SUB)
-    )
+    def _check(td, m) -> bool:
+        return check_token_against_issuer_based_model_obj(td, m, client_id_claims=CLAIMS)
 
-    assert check_token_against_issuer_based_model_obj(sd.TEST_TOKEN_DATA, IssuerAndSubjectModel(iss=sd.ISS, sub=sd.SUB))
-    assert not check_token_against_issuer_based_model_obj(
-        sd.TEST_TOKEN_DATA, IssuerAndSubjectModel(iss=sd.ISS, sub="other")
-    )
+    assert not _check(sd.TEST_TOKEN_DATA, IssuerAndSubjectModel(iss="other", sub=sd.SUB))
 
-    assert check_token_against_issuer_based_model_obj(
-        sd.TEST_TOKEN_DATA, IssuerAndClientModel(iss=sd.ISS, client=sd.CLIENT)
-    )
-    assert not check_token_against_issuer_based_model_obj(
-        sd.TEST_TOKEN_DATA, IssuerAndClientModel(iss=sd.ISS, client="other")
-    )
+    assert _check(sd.TEST_TOKEN_DATA, IssuerAndSubjectModel(iss=sd.ISS, sub=sd.SUB))
+    assert not _check(sd.TEST_TOKEN_DATA, IssuerAndSubjectModel(iss=sd.ISS, sub="other"))
+
+    assert _check(sd.TEST_TOKEN_DATA, IssuerAndClientModel(iss=sd.ISS, client=sd.CLIENT))
+    assert not _check(sd.TEST_TOKEN_DATA, IssuerAndClientModel(iss=sd.ISS, client="other"))
+
+    # RFC 9068 access token: client_id claim, no azp
+    td_client_id = {"iss": sd.ISS, "sub": sd.SUB, "aud": "account", "client_id": sd.CLIENT}
+    assert _check(td_client_id, IssuerAndClientModel(iss=sd.ISS, client=sd.CLIENT))
 
     with pytest.raises(NotImplementedError):
-        check_token_against_issuer_based_model_obj(sd.TEST_TOKEN_DATA, FakeIssBased(iss=sd.ISS))
+        _check(sd.TEST_TOKEN_DATA, FakeIssBased(iss=sd.ISS))
 
 
 def test_invalid_group_membership():
     with pytest.raises(NotImplementedError):
         # noinspection PyTypeChecker
-        check_if_token_is_in_group(sd.TEST_TOKEN_DATA, FakeGroupType1())
+        check_if_token_is_in_group(sd.TEST_TOKEN_DATA, FakeGroupType1(), client_id_claims=CLAIMS)
 
 
 #         check_if_token_is_in_group(sd.TEST_TOKEN_DATA, {"id": 1000, "membership": {}})
@@ -87,14 +133,15 @@ def test_invalid_group_membership():
 
 
 def test_group_expiry():
-    assert not check_if_token_is_in_group(sd.TEST_TOKEN_DATA, sd.TEST_EXPIRED_GROUP)
+    assert not check_if_token_is_in_group(sd.TEST_TOKEN_DATA, sd.TEST_EXPIRED_GROUP, client_id_claims=CLAIMS)
 
 
 @pytest.mark.parametrize("group, is_member", sd.TEST_GROUPS)
 def test_group_membership(group: GroupModel, is_member: bool):
-    assert not check_if_token_is_in_group(None, group)
-    assert check_if_token_is_in_group(sd.TEST_TOKEN_DATA, group) == is_member
-    assert not check_if_token_is_in_group(sd.TEST_TOKEN_FOREIGN_ISS, group)  # All groups have local issuer
+    assert not check_if_token_is_in_group(None, group, client_id_claims=CLAIMS)
+    assert check_if_token_is_in_group(sd.TEST_TOKEN_DATA, group, client_id_claims=CLAIMS) == is_member
+    # All groups have local issuer:
+    assert not check_if_token_is_in_group(sd.TEST_TOKEN_FOREIGN_ISS, group, client_id_claims=CLAIMS)
 
 
 @pytest.mark.parametrize(
@@ -122,7 +169,7 @@ def test_group_membership(group: GroupModel, is_member: bool):
     ),
 )
 def test_subject_match(groups_dict, token, subject, res, logger: BoundLogger):
-    assert check_if_token_matches_subject(groups_dict, token, subject, logger) == res
+    assert check_if_token_matches_subject(groups_dict, token, subject, logger, client_id_claims=CLAIMS) == res
 
 
 def test_invalid_subject(logger: BoundLogger):
@@ -130,14 +177,18 @@ def test_invalid_subject(logger: BoundLogger):
     with pytest.raises(InvalidSubject):
         # No groups defined
         check_if_token_matches_subject(
-            {}, sd.TEST_TOKEN_DATA, sd.TEST_GRANT_GROUP_0_PROJECT_1_QUERY_DATA.subject, logger
+            {}, sd.TEST_TOKEN_DATA, sd.TEST_GRANT_GROUP_0_PROJECT_1_QUERY_DATA.subject, logger, client_id_claims=CLAIMS
         )
 
     # New subject type (not handled):
     with pytest.raises(NotImplementedError):
         # noinspection PyTypeChecker
         check_if_token_matches_subject(
-            {}, sd.TEST_TOKEN_DATA, FakeSubjectType1.model_validate(FakeSubjectType1Inner()), logger
+            {},
+            sd.TEST_TOKEN_DATA,
+            FakeSubjectType1.model_validate(FakeSubjectType1Inner()),
+            logger,
+            client_id_claims=CLAIMS,
         )
 
 
@@ -261,7 +312,9 @@ async def test_grant_permissions_set(
     for gid, gr in groups_dict.items():
         await db_no.set_group(gid, gr)
 
-    matching_token = tuple(filter_matching_grants(grants, groups_dict, token_data, resource, logger))
+    matching_token = tuple(
+        filter_matching_grants(grants, groups_dict, token_data, resource, logger, client_id_claims=CLAIMS)
+    )
     permissions_set = await pe_no.determine_permissions(resource, token, token_data, logger)
     assert len(matching_token) == num_matching  # Missing group definition, so doesn't apply
     assert permissions_set == true_permissions_set
@@ -278,6 +331,7 @@ def test_grant_filtering_1(logger: BoundLogger):
             sd.TEST_TOKEN_FOREIGN_ISS,
             sd.RESOURCE_PROJECT_1_DATASET_A,
             logger,
+            client_id_claims=CLAIMS,
         )
     )
     assert len(matching_token) == 1  # Everyone + everything applies, but not grant 2 (foreign issuer, not in group 0)
@@ -294,6 +348,7 @@ def test_grant_filtering_2(logger: BoundLogger):
             sd.TEST_TOKEN_FOREIGN_ISS,
             sd.RESOURCE_PROJECT_1_DATASET_A,
             logger,
+            client_id_claims=CLAIMS,
         )
     )
     assert len(matching_token) == 0  # Foreign issuer, not in group 0
@@ -370,6 +425,19 @@ async def test_permissions_endpoint_list_expired_token(db: Database, test_client
         "/policy/permissions", headers={"Authorization": f"Bearer {tkn}"}, json=PERMISSIONS_RESOURCES_LIST
     )
     assert res.status_code == status.HTTP_200_OK  # 'fine', but no permissions - expired token
+    assert res.json()["result"] == [[], []]
+
+
+# noinspection PyUnusedLocal
+@pytest.mark.asyncio
+async def test_permissions_endpoint_list_token_without_exp(db: Database, test_client: TestClient, db_cleanup):
+    await _eval_test_data(db)
+    td = {k: v for k, v in sd.make_fresh_david_token().items() if k != "exp"}
+    tkn = jwt.encode(td, sd.TEST_TOKEN_SECRET, sd.TEST_TOKEN_SIGNING_ALG)
+    res = test_client.post(
+        "/policy/permissions", headers={"Authorization": f"Bearer {tkn}"}, json=PERMISSIONS_RESOURCES_LIST
+    )
+    assert res.status_code == status.HTTP_200_OK  # no permissions, rather than a 500
     assert res.json()["result"] == [[], []]
 
 

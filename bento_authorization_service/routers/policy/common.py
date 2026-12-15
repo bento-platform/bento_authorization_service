@@ -60,5 +60,8 @@ async def use_token_data_or_return_error_state[T: BaseModel](
     except jwt.DecodeError:
         # Actually throw an HTTP error for this one
         raise HTTPException(detail="Bearer token must be a valid JWT", status_code=status.HTTP_400_BAD_REQUEST)
+    except jwt.InvalidTokenError as e:  # e.g., missing required claim
+        await logger.awarning("got invalid token", exception_repr=repr(e))
+        return err_state
 
     return await create_response(token, cast(TokenData | None, token_data))

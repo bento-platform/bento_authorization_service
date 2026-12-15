@@ -38,21 +38,21 @@ class BaseIdPManager(ABC):
         self,
         logger: BoundLogger,
         openid_config_url: str,
-        audience: str,
+        audience: str | tuple[str, ...],
         disabled_token_signing_algorithms: frozenset[str],
         debug: bool,
     ):
         self._logger: BoundLogger = logger
 
         self._openid_config_url: str = openid_config_url
-        self._audience: str = audience
+        self._audience: str | tuple[str, ...] = audience  # PyJWT accepts a token if any of its aud values is in here
         self._disabled_token_signing_algorithms: frozenset[str] = disabled_token_signing_algorithms
         self._debug: bool = debug
 
         self._initialized: bool = False
 
     @property
-    def audience(self) -> str:
+    def audience(self) -> str | tuple[str, ...]:
         return self._audience
 
     @property
@@ -83,6 +83,8 @@ class BaseIdPManager(ABC):
             signing_key if isinstance(signing_key, str) else signing_key.key,
             audience=self.audience,
             algorithms=tuple(permitted_algs),  # type hint wants sequence
+            # PyJWT only checks exp if present: without this, a token without exp would never expire
+            options={"require": ["exp"]},
         )
 
     @staticmethod
@@ -112,7 +114,7 @@ class IdPManager(BaseIdPManager):
         self,
         logger: BoundLogger,
         openid_config_url: str,
-        audience: str,
+        audience: str | tuple[str, ...],
         disabled_token_signing_algorithms: frozenset[str],
         debug: bool = False,
     ):
