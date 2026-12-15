@@ -11,7 +11,7 @@ from structlog.stdlib import BoundLogger
 from ..data_provider.base import BaseDataProvider
 from ..idp_manager import BaseIdPManager
 from ..models import ResourceModel, ResourceSpecificModel
-from .evaluation import DEFAULT_CLIENT_ID_CLAIMS, BentoPolicyEngine
+from .evaluation import BentoPolicyEngine
 from .token_data import TokenData
 
 __all__ = ["PcglPolicyEngine"]
@@ -48,7 +48,7 @@ class PcglPolicyEngine(BentoPolicyEngine):
         provider: BaseDataProvider,
         *,
         jwt_access_tokens: bool = True,
-        client_id_claims: Sequence[str] = DEFAULT_CLIENT_ID_CLAIMS,
+        client_id_claims: tuple[str, ...],
         pcgl_authz_url: str,
         pcgl_service_id: str,
         pcgl_service_secret: SecretStr,

@@ -22,7 +22,7 @@ def get_policy_engine(
             idp_manager,
             provider,
             jwt_access_tokens=config.jwt_access_tokens,
-            client_id_claims=config.client_id_claims,
+            client_id_claims=config.token_client_id_claims,
             pcgl_authz_url=config.pcgl_authz_service_url,
             pcgl_service_id=config.pcgl_service_id,
             pcgl_service_secret=config.pcgl_service_secret,
@@ -33,7 +33,10 @@ def get_policy_engine(
             verify_ssl=config.bento_validate_ssl,
         )
     return BentoPolicyEngine(
-        idp_manager, provider, jwt_access_tokens=config.jwt_access_tokens, client_id_claims=config.client_id_claims
+        idp_manager,
+        provider,
+        jwt_access_tokens=config.jwt_access_tokens,
+        client_id_claims=config.token_client_id_claims,
     )
 
 

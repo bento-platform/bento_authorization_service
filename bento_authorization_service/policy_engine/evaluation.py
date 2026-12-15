@@ -8,6 +8,7 @@ from bento_lib.search.data_structure import check_ast_against_data_structure
 from bento_lib.search.queries import convert_query_to_ast_and_preprocess
 from structlog.stdlib import BoundLogger
 
+from ..constants import STANDARD_CLIENT_ID_CLAIMS
 from ..data_provider.base import BaseDataProvider
 from ..idp_manager import BaseIdPManager
 from ..json_schemas import TOKEN_DATA
@@ -33,7 +34,6 @@ from .token_data import TokenData
 
 __all__ = [
     "InvalidSubject",
-    "DEFAULT_CLIENT_ID_CLAIMS",
     "get_token_client",
     "check_token_against_issuer_based_model_obj",
     "check_if_token_is_in_group",
@@ -61,17 +61,11 @@ class InvalidSubject(Exception):
     pass
 
 
-# Standard claims holding the token's client ID: azp (OIDC) and client_id (RFC 9068).
-DEFAULT_CLIENT_ID_CLAIMS: tuple[str, ...] = ("azp", "client_id")
-
-
-def get_token_client(
-    token_data: TokenData | None, client_id_claims: Sequence[str] = DEFAULT_CLIENT_ID_CLAIMS
-) -> str | None:
+def get_token_client(token_data: TokenData | None, client_id_claims: tuple[str, ...]) -> str | None:
     """
-    Get the client ID of a token from the first of the given claims which has a non-empty string value.
-    The aud claim is a special case: it is non-standard as a client ID (in RFC 9068, aud is the resource server), but
-    some IdPs (e.g., CILogon) only put the client ID there. It is only used if it has a single value.
+    Get the client ID of a token: the first of the given claims with a non-empty string value.
+    Wherever it is listed, aud is only a fallback (single audience, no azp or client_id); otherwise a token issued to
+    client A for audience B would be taken as client B's.
     :param token_data: Token data (decoded token claims), or None if anonymous.
     :param client_id_claims: Claims to look for the client ID in, in order of priority.
     :return: The client ID, or None if not found.
@@ -79,8 +73,11 @@ def get_token_client(
     td = token_data or {}
     for claim in client_id_claims:
         value = td.get(claim)
-        if claim == "aud" and isinstance(value, list):
-            value = value[0] if len(value) == 1 else None
+        if claim == "aud":
+            if any(td.get(c) for c in STANDARD_CLIENT_ID_CLAIMS):
+                continue
+            if isinstance(value, list):
+                value = value[0] if len(value) == 1 else None
         if isinstance(value, str) and value:
             return value
     return None
@@ -89,7 +86,8 @@ def get_token_client(
 def check_token_against_issuer_based_model_obj(
     token_data: TokenData | None,
     m: BaseIssuerModel,
-    client_id_claims: Sequence[str] = DEFAULT_CLIENT_ID_CLAIMS,
+    *,
+    client_id_claims: tuple[str, ...],
 ) -> bool:
     td = token_data or {}
 
@@ -116,13 +114,16 @@ def check_if_token_is_in_group(
     token_data: TokenData | None,
     group: GroupModel,
     get_now: Callable[[], datetime] = datetime.now,
-    client_id_claims: Sequence[str] = DEFAULT_CLIENT_ID_CLAIMS,
+    *,
+    client_id_claims: tuple[str, ...],
 ) -> bool:
     """
     TODO
     :param token_data: TODO
     :param group: TODO
     :param get_now: TODO
+    :param client_id_claims: Token claims to read the client ID from, for {iss, client} members. Not used by
+      expression-based memberships, which match the raw token claims.
     :return: TODO
     """
 
@@ -137,7 +138,7 @@ def check_if_token_is_in_group(
     if isinstance(membership, GroupMembershipMembers):
         # Check if any issuer and (client ID | subject ID) match --> token bearer is a member of this group
         return any(
-            check_token_against_issuer_based_model_obj(token_data, member.root, client_id_claims)
+            check_token_against_issuer_based_model_obj(token_data, member.root, client_id_claims=client_id_claims)
             for member in membership.members
         )
 
@@ -164,7 +165,8 @@ def check_if_token_matches_subject(
     token_data: TokenData | None,
     subject: SubjectModel,
     logger: BoundLogger,
-    client_id_claims: Sequence[str] = DEFAULT_CLIENT_ID_CLAIMS,
+    *,
+    client_id_claims: tuple[str, ...],
 ) -> bool:
     # First, check if the subject matches.
     #  - If the grant applies to everyone, it automatically includes the current token/anonymous user.
@@ -181,7 +183,7 @@ def check_if_token_matches_subject(
         logger.error("invalid subject encountered - group not found", subject=subject, group=s.group)
         raise InvalidSubject(str(subject))
     elif isinstance(s, BaseIssuerModel):
-        return check_token_against_issuer_based_model_obj(token_data, s, client_id_claims)
+        return check_token_against_issuer_based_model_obj(token_data, s, client_id_claims=client_id_claims)
     else:
         raise _subject_not_implemented(s, logger)
 
@@ -268,7 +270,8 @@ def filter_matching_grants(
     requested_resource: ResourceModel,
     logger: BoundLogger,
     get_now: Callable[[], datetime] = datetime.now,
-    client_id_claims: Sequence[str] = DEFAULT_CLIENT_ID_CLAIMS,
+    *,
+    client_id_claims: tuple[str, ...],
 ) -> Generator[GrantModel, None, None]:
     """
     TODO
@@ -290,7 +293,7 @@ def filter_matching_grants(
 
         try:
             subject_matches: bool = check_if_token_matches_subject(
-                groups_dict, token_data, g.subject, logger, client_id_claims
+                groups_dict, token_data, g.subject, logger, client_id_claims=client_id_claims
             )
             resource_matches: bool = resource_is_equivalent_or_contained(requested_resource, g.resource, logger)
             if subject_matches and resource_matches:
@@ -317,13 +320,14 @@ class BentoPolicyEngine(PolicyEngine):
         self,
         idp_manager: BaseIdPManager,
         provider: BaseDataProvider,
+        *,
         jwt_access_tokens: bool = True,
-        client_id_claims: Sequence[str] = DEFAULT_CLIENT_ID_CLAIMS,
+        client_id_claims: tuple[str, ...],
     ):
         self.idp_manager = idp_manager
         self.provider = provider
         self.jwt_access_tokens = jwt_access_tokens
-        self.client_id_claims = tuple(client_id_claims)
+        self.client_id_claims = client_id_claims
 
     async def _resolve_token_data(self, token: str | None, token_data: TokenData | None) -> TokenData | None:
         """
@@ -457,7 +461,8 @@ class BentoPolicyEngine(PolicyEngine):
             "decisions": evaluation_matrix,
             **extra,
         }
-        await logger.ainfo("evaluate", log_obj)
+        # Keyword arguments: structlog's PositionalArgumentsFormatter would swallow a positional dict
+        await logger.ainfo("evaluate", **log_obj)
 
     async def evaluate(
         self,

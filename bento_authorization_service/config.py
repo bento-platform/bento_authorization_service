@@ -1,13 +1,13 @@
 from functools import lru_cache
 from pathlib import Path
-from typing import Annotated, Any, Literal, Self
+from typing import Annotated, Any, Literal, Self, TypeVar
 
 from bento_lib.config.pydantic import BentoFastAPIBaseConfig
 from fastapi import Depends
-from pydantic import BeforeValidator, SecretStr, model_validator
+from pydantic import BeforeValidator, Field, SecretStr, model_validator
 from pydantic_settings import SettingsConfigDict
 
-from .constants import SERVICE_ARTIFACT, SERVICE_GROUP
+from .constants import SERVICE_ARTIFACT, SERVICE_GROUP, STANDARD_CLIENT_ID_CLAIMS, ClientIdClaim
 
 __all__ = [
     "Config",
@@ -22,9 +22,15 @@ def ensure_blank_to_none(value: Any) -> Any:
     return value
 
 
-def split_semicolon_list(value: str) -> tuple[str, ...]:
+def split_semicolon_list(value: Any) -> Any:
     # ";" rather than "," as a separator (same as CORS_ORIGINS), since some client IDs contain commas (e.g. CILogon's)
-    return tuple(s for s in (x.strip() for x in value.split(";")) if s)
+    if isinstance(value, str):
+        return tuple(s for s in (x.strip() for x in value.split(";")) if s)
+    return value
+
+
+T = TypeVar("T")
+SemicolonList = Annotated[tuple[T, ...], BeforeValidator(split_semicolon_list), Field(min_length=1)]
 
 
 class Config(BentoFastAPIBaseConfig):
@@ -51,12 +57,10 @@ class Config(BentoFastAPIBaseConfig):
 
     #  - Accepted access token audience(s), separated by ";"; a token is accepted if any of its aud values is in this
     #    list. Default: Keycloak's access token audience.
-    token_audience: str = "account"
-    #  - Token claims to read the client ID from, for {iss, client} subjects, separated by ";". The first claim with a
-    #    non-empty string value wins. azp is the OIDC claim; client_id is the RFC 9068 (JWT access token) claim.
-    #    "aud" is non-standard (in RFC 9068, aud is the resource server), but some IdPs (e.g., CILogon) only put the
-    #    client ID there; it is only used if it has a single value. Only add "aud" for such IdPs.
-    token_client_id_claims: str = "azp;client_id"
+    token_audience: SemicolonList[str] = ("account",)
+    #  - Token claims to read the client ID from for {iss, client} subjects, in order of priority, separated by ";".
+    #    "aud" is opt-in, for IdPs which only put the client ID there (e.g., CILogon); see get_token_client.
+    token_client_id_claims: SemicolonList[ClientIdClaim] = STANDARD_CLIENT_ID_CLAIMS
     #  - Default set of disabled 'insecure' algorithms (in this case symmetric key algorithms)
     disabled_token_signing_algorithms: frozenset = frozenset(["HS256", "HS384", "HS512"])
     #  - Whether we expect access tokens to be JWTs. If False, bearer tokens are not decoded, so Bento grants treat
@@ -78,22 +82,6 @@ class Config(BentoFastAPIBaseConfig):
     pcgl_authz_action_method: str = "GET"
     #  - Total timeout for each request to the PCGL authz service, in seconds
     pcgl_request_timeout: float = 10
-
-    @property
-    def token_audiences(self) -> tuple[str, ...]:
-        return split_semicolon_list(self.token_audience)
-
-    @property
-    def client_id_claims(self) -> tuple[str, ...]:
-        return split_semicolon_list(self.token_client_id_claims)
-
-    @model_validator(mode="after")
-    def check_token_settings(self) -> Self:
-        if not self.token_audiences:
-            raise ValueError("token_audience must contain at least one audience")
-        if not self.client_id_claims:
-            raise ValueError("token_client_id_claims must contain at least one claim")
-        return self
 
     @model_validator(mode="after")
     def check_pcgl_settings(self) -> Self:
