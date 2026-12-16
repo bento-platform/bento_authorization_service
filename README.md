@@ -72,6 +72,34 @@ For more environment variable configuration options see the `Config` object in
 [config.py](./bento_authorization_service/config.py).
 
 
+### Token validation
+
+| Variable                 | Default          | Description                                                                                                          |
+| ------------------------ | ---------------- | -------------------------------------------------------------------------------------------------------------------- |
+| `OPENID_CONFIG_URL`      | (local Keycloak) | IdP OpenID configuration URL; its JWKS verifies token signatures.                                                    |
+| `TOKEN_AUDIENCE`         | `account`        | Accepted audiences. A token is accepted if any of its `aud` values is listed.                                        |
+| `TOKEN_CLIENT_ID_CLAIMS` | `azp;client_id`  | Claims to read the client ID from for `{"iss", "client"}` subjects, by priority. Allowed: `azp`, `client_id`, `aud`. |
+
+Lists are separated by `;`, since some client IDs contain commas; quote them in shell scripts. Tokens without `exp`
+are rejected.
+
+#### IdPs which only put the client ID in `aud` (e.g., CILogon)
+
+Example with one client for sign-ins and one for a script:
+
+```
+TOKEN_AUDIENCE=cilogon:/client_id/<sign-in client>;cilogon:/client_id/<script client>
+TOKEN_CLIENT_ID_CLAIMS=azp;client_id;aud
+```
+
+`aud` is only used as the client ID if the token has a single audience and no `azp` or `client_id`. Group membership
+expressions cannot match `aud`; use member lists for these clients.
+
+> [!IMPORTANT]
+> Use a separate client for each service identity, and only give `{"iss", "client"}` grants to those clients: a client
+> grant applies to every token of that client, e.g., to every user who signs in through it.
+
+
 ### Policy engine and PCGL authorization
 
 | Variable                      | Default         | Description                                                                                                                             |
